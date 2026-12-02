@@ -66,20 +66,21 @@ def study_summary(store,account):
 def history_archive(store):
     output=tempfile.SpooledTemporaryFile(max_size=8*1024*1024,mode='w+b')
     counts={};hashes={};export_ts=int(time.time())
+    csv_kinds=('decision','position','trial','equity')
+    csv_fields={kind:set() for kind in csv_kinds}
     with store.export_snapshot() as reader,zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED,compresslevel=5) as z:
         for kind in sorted(KINDS):
             name=kind+'.jsonl';h=hashlib.sha256();count=0
+            fields=csv_fields.get(kind)
             with z.open(name,'w') as f:
                 for batch in reader.export_batches(kind):
                     for row in batch:
+                        if fields is not None:fields.update(row)
                         b=json_bytes(row)+b'\n';h.update(b);f.write(b);count+=1
             counts[kind]=count;hashes[name]=h.hexdigest()
-        for kind in ['decision','position','trial','equity']:
-            # All fields retained, including nested excursion/threshold metadata.
-            keys=set()
-            for batch in reader.export_batches(kind):
-                for row in batch:keys.update(row)
-            keys=sorted(keys or ({'created_ts','account_id','signal','reason','executed'} if kind=='decision' else
+        for kind in csv_kinds:
+            # Reuse columns collected during the JSONL scan of the same snapshot.
+            keys=sorted(csv_fields[kind] or ({'created_ts','account_id','signal','reason','executed'} if kind=='decision' else
                 {'entry_ts','account_id','side','entry_price','stop_price','take_price','pnl','mfe_r','mae_r','tp_price_progress'} if kind in ['position','trial'] else
                 {'ts','account_id','bank','equity','drawdown_usd','drawdown_pct'}))
             with z.open(kind+'.csv','w') as binary:
