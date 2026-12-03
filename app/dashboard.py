@@ -1,6 +1,7 @@
 """Read-only restoration of the existing UP-only PAPER dashboard."""
 from __future__ import annotations
 
+import json
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,7 +20,10 @@ from . import db
 from . import main as history_api
 from .config import SETTINGS
 
-REVISION = "fusion-222-up-only-readonly-dashboard-2026-12-03"
+REVISION = "fusion-222-up-only-paper-backfill-2026-12-03"
+
+_RESULT_FILE = Path(__file__).with_name("paper_backfill_result.json")
+BACKFILL = json.loads(_RESULT_FILE.read_text()) if _RESULT_FILE.is_file() else None
 
 REPLAY_COVERAGE = {
     "status": "waiting_for_market_data",
@@ -46,6 +50,11 @@ async def reporting_lifespan(app: FastAPI):
         raise RuntimeError("Saved history cutoff differs from the original UP-only replay")
     if int(state.get("retro_trades_count") or 0) != len(seed["bets"]):
         raise RuntimeError("Saved retro count differs from the original UP-only replay")
+    if BACKFILL:
+        if abs(float(state["bank"]) - BACKFILL["period"]["opening_bank"]) > 0.000001:
+            raise RuntimeError("Saved PAPER bank changed since the backfill")
+        if BACKFILL["combined"]["trades_count"] != int(state["trades_count"]) + len(BACKFILL["trades"]):
+            raise RuntimeError("Saved PAPER trade count changed since the backfill")
     yield
 
 
@@ -95,7 +104,37 @@ def status(
         "last_decision_at": last_decision.get("created_at"),
         "last_decision_epoch": last_decision.get("betting_epoch"),
     })
+    if BACKFILL:
+        result["replay_coverage"] = {**REPLAY_COVERAGE, "status": "partially_replayed" if BACKFILL["unresolved"] else "replayed"}
+        result["paper_backfill"] = {k: v for k, v in BACKFILL.items() if k != "trades"}
     return history_api._json_safe(result)
+
+
+@app.get("/history/backfill")
+def backfill_history(limit: int = Query(50, ge=1, le=1000), offset: int = Query(0, ge=0)):
+    rows = BACKFILL["trades"] if BACKFILL else []
+    return {"ok": True, "count": len(rows), "history": rows[offset:offset + limit]}
+
+
+@app.get("/history/combined-with-backfill")
+def combined_after_backfill(limit: int = Query(50, ge=1, le=1000), offset: int = Query(0, ge=0)):
+    rows = BACKFILL["trades"] if BACKFILL else []
+    page = rows[offset:offset + limit]
+    if len(page) < limit:
+        page += db.combined_trade_history(limit - len(page), max(0, offset - len(rows)))
+    return history_api._json_safe({"ok": True, "count": db.combined_trade_count() + len(rows), "history": page})
+
+
+@app.get("/history/export-backfill.csv")
+def export_backfill():
+    return history_api._csv_response(BACKFILL["trades"] if BACKFILL else [], "fusion_222_paper_backfill.csv")
+
+
+@app.get("/history/export-combined-with-backfill.csv")
+def export_combined_after_backfill():
+    reconstructed = BACKFILL["trades"] if BACKFILL else []
+    history = db.combined_trade_history(SETTINGS.history_api_max_limit, 0)
+    return history_api._csv_response(reconstructed + history, "fusion_222_paper_combined.csv")
 
 
 # Keep the existing history and CSV contracts and their exact accounting.
@@ -113,7 +152,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 <title>FUSION-222 ONLY UP — тестовая история</title>
 <style>
 :root{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;color:#eef6fa;background:#071018;font-size:16px;color-scheme:dark}
-*{box-sizing:border-box}body{margin:0}main{max-width:1480px;margin:auto;padding:32px 24px 60px}
+[hidden]{display:none!important}*{box-sizing:border-box}body{margin:0}main{max-width:1480px;margin:auto;padding:32px 24px 60px}
 header{display:flex;justify-content:space-between;align-items:center;gap:20px;margin-bottom:28px}
 .logo{font-weight:850;letter-spacing:-1px;font-size:26px;color:#4dddb3}.logo small{font-weight:500;font-size:16px;color:#a1b3c3;letter-spacing:0}
 h1{font-size:clamp(27px,4vw,42px);margin:10px 0}h2{font-size:22px;margin:0 0 16px}
@@ -142,10 +181,10 @@ td:nth-child(2),th:nth-child(2){text-align:left}.pagination{display:flex;justify
 <div class="status"><strong id="connection">Загрузка сохранённой истории…</strong><span id="last-data" class="muted">Проверка базы данных</span><p class="caption">Режим просмотра истории. Тестовая торговля приостановлена.</p></div>
 <div id="error" class="error" role="alert" hidden></div>
 <section id="replay-coverage" class="status" aria-label="Пересчёт после остановки" hidden>
-  <strong>Пересчёт с 9 ноября ожидает данных</strong>
+  <strong id="replay-title">Пересчёт с 9 ноября ожидает данных</strong>
   <span id="replay-rounds" class="muted"></span>
-  <p class="caption">Результаты раундов получены из PancakeSwap. Для расчёта сигналов нужен исторический стакан Binance Spot BNB/USDT в момент каждого решения.</p>
-  <p class="caption">Банк и прибыль ниже показывают сохранённую историю до остановки.</p>
+  <p class="caption" id="replay-note">Результаты раундов получены из PancakeSwap. Для расчёта сигналов нужен исторический стакан Binance Spot BNB/USDT в момент каждого решения.</p>
+  <p class="caption" id="replay-detail">Банк и прибыль ниже показывают сохранённую историю до остановки.</p>
 </section>
 <div class="toolbar"><span id="period" class="muted">Период истории: —</span><button id="refresh" type="button">Обновить данные</button></div>
 <section class="metrics" aria-label="Результаты теста">
@@ -161,12 +200,12 @@ td:nth-child(2),th:nth-child(2){text-align:left}.pagination{display:flex;justify
 <div class="card"><div class="label">Тест после запуска</div><div class="value" id="forward-pnl">—</div><p id="forward-count">—</p><p>Сохранённые тестовые сделки, принятые работающим PAPER-ботом.</p></div>
 </section>
 <section class="panel">
-<div class="toolbar"><h2>История сделок</h2><div class="tabs"><button class="active" data-mode="combined">Все закрытые</button><button data-mode="retro">Пересчёт</button><button data-mode="live">Тест после запуска</button></div></div>
+<div class="toolbar"><h2>История сделок</h2><div class="tabs"><button class="active" data-mode="combined-with-backfill">Все закрытые</button><button data-mode="retro">Пересчёт</button><button data-mode="live">Тест после запуска</button><button data-mode="backfill" id="replay-tab" hidden>С 9 ноября</button></div></div>
 <div class="table-wrap"><table><thead><tr><th>Время · Дубай</th><th>Epoch</th><th>Источник</th><th>Направление</th><th>Ставка</th><th>Результат</th><th>Чистая прибыль</th><th>Банк после</th></tr></thead><tbody id="history"><tr><td colspan="8">Загрузка…</td></tr></tbody></table></div>
 <div class="pagination"><button id="previous" disabled>Предыдущие</button><span id="page" class="muted">—</span><button id="next" disabled>Следующие</button></div>
 </section>
-<div class="downloads" style="margin-top:20px"><a class="button" href="/history/export-combined.csv">CSV · вся история</a><a class="button" href="/history/export-retro.csv">CSV · пересчёт</a><a class="button" href="/history/export-live.csv">CSV · тест после запуска</a></div>
-<p class="disclosure">Банк и прибыль включают ретроспективный пересчёт и последующий тест. Это виртуальные результаты PAPER, не доход реального кошелька. Условия исходной модели: EV ≥ 2%, вероятность ≥ 53%, готовый payout bucket, Shadow Recent, Quality PF ≥ 0,85.</p>
+<div class="downloads" style="margin-top:20px"><a class="button" href="/history/export-combined-with-backfill.csv">CSV · вся история</a><a class="button" id="replay-csv" href="/history/export-backfill.csv" hidden>CSV · с 9 ноября</a><a class="button" href="/history/export-retro.csv">CSV · пересчёт</a><a class="button" href="/history/export-live.csv">CSV · тест после запуска</a></div>
+<p class="disclosure">Банк и прибыль учитывают выбранную историю PAPER и модельный пересчёт после остановки, когда он доступен. Все суммы виртуальные. Условия исходной модели: EV ≥ 2%, вероятность ≥ 53%, готовый payout bucket, Shadow Recent, Quality PF ≥ 0,85.</p>
 </main>
 <script>
 (function(){
@@ -174,7 +213,7 @@ td:nth-child(2),th:nth-child(2){text-align:left}.pagination{display:flex;justify
 const $=id=>document.getElementById(id);
 const fmt=new Intl.NumberFormat("en-US",{style:"currency",currency:"USD",minimumFractionDigits:2,maximumFractionDigits:2});
 const count=new Intl.NumberFormat("ru-RU");
-let mode="combined",offset=0,total=0,busy=false;
+let mode="combined-with-backfill",offset=0,total=0,busy=false;
 const limit=50;
 function numeric(v){return v!==null&&v!==undefined&&v!==""&&Number.isFinite(Number(v));}
 function money(v){return numeric(v)?fmt.format(Number(v)):"—";}
@@ -184,11 +223,20 @@ function colored(id,value){set(id,money(value));$(id).className="value "+(Number
 function esc(v){return String(v??"—").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 async function api(path){const c=new AbortController(),t=setTimeout(()=>c.abort(),30000);try{const r=await fetch(path,{cache:"no-store",signal:c.signal});if(!r.ok)throw Error("HTTP "+r.status);return await r.json();}finally{clearTimeout(t);}}
 function pagination(){const n=total?Math.floor(offset/limit)+1:0;set("page","Страница "+n+" из "+Math.ceil(total/limit)+" · записей "+count.format(total));$("previous").disabled=busy||offset===0;$("next").disabled=busy||offset+limit>=total;}
-function renderStatus(data){const s=data.paper_state||{};
+function renderStatus(data){const saved=data.paper_state||{}, replay=data.paper_backfill, s=replay?.combined||saved;
 set("connection","История доступна · торговля приостановлена");
 set("last-data","Последнее сохранённое решение: "+date(data.last_decision_at)+" · Дубай, UTC+4");
 const coverage=data.replay_coverage;
-if(coverage?.status==="waiting_for_market_data"){
+if(replay){
+  const p=replay.period,c=replay.counts;
+  set("replay-title","Модельный пересчёт с 9 ноября");
+  set("replay-rounds","Срез "+date(replay.checked_at)+" по Дубаю · фиксированная точка входа за 40 секунд");
+  set("replay-note","Чистая прибыль "+money(p.pnl)+" · закрыто "+count.format(p.trades_count)+" · W "+p.wins+" / L "+p.losses+" · макс. просадка "+money(p.max_drawdown)+" · банк "+money(p.bank));
+  set("replay-detail","Банк до пересчёта "+money(p.opening_bank)+" · без результата оракула "+count.format(c.no_oracle_result||0)+" · с отключённым компонентом Binance "+count.format(c.book_fallback||0)+" · пропущено из-за неполных данных "+count.format(replay.unresolved.length)+".");
+  $("replay-coverage").hidden=false;
+  $("replay-tab").hidden=false;
+  $("replay-csv").hidden=false;
+}else if(coverage?.status==="waiting_for_market_data"){
   set("replay-rounds",count.format(coverage.round_count)+" раундов проверено, "+count.format(coverage.settled_rounds)+" с итогом от оракула · срез "+date(coverage.checked_at)+" по Дубаю");
   $("replay-coverage").hidden=false;
 }
@@ -199,12 +247,12 @@ set("trades",count.format(s.trades_count??0));set("wl","W "+(s.wins??0)+" / L "+
 set("wr",numeric(s.win_rate)?(100*Number(s.win_rate)).toLocaleString("ru-RU",{maximumFractionDigits:2})+"%":"—");set("pf",numeric(s.profit_factor)?Number(s.profit_factor).toFixed(3)+"×":"—");
 set("dd",money(s.max_drawdown));set("streak","Макс. серия убытков: "+(s.max_loss_streak??"—"));
 colored("retro-pnl",s.retro_pnl);set("retro-count",count.format(s.retro_trades_count??0)+" закрытых сделок");
-colored("forward-pnl",numeric(s.pnl)&&numeric(s.retro_pnl)?Number(s.pnl)-Number(s.retro_pnl):null);
-set("forward-count",count.format(Math.max(0,Number(s.trades_count||0)-Number(s.retro_trades_count||0)))+" закрытых сделок · решений "+count.format(data.live_decision_count??0));
+colored("forward-pnl",numeric(saved.pnl)&&numeric(saved.retro_pnl)?Number(saved.pnl)-Number(saved.retro_pnl):null);
+set("forward-count",count.format(Math.max(0,Number(saved.trades_count||0)-Number(saved.retro_trades_count||0)))+" закрытых сделок · решений "+count.format(data.live_decision_count??0));
 }
 function renderHistory(data){total=Number(data.count)||0;const rows=data.history||[];
 $("history").innerHTML=rows.length?rows.map(x=>{const pnl=x.projected_pnl??x.pnl,bank=x.version_bank_after??x.bank_after,when=x.created_at??x.locked_at_chain_timestamp;
-const result=x.outcome||((x.settled===false||!numeric(pnl))?"Ожидает":"—");const origin=x.origin==="RETRO"?"Пересчёт":"Тест";return "<tr><td>"+esc(date(when))+"</td><td>"+esc(x.betting_epoch)+"</td><td>"+origin+"</td><td>"+esc(x.signal)+"</td><td>"+esc(money(x.projected_stake??x.stake))+"</td><td>"+esc(result)+"</td><td class='"+(Number(pnl)>0?"positive":Number(pnl)<0?"negative":"")+"'>"+esc(money(pnl))+"</td><td>"+esc(money(bank))+"</td></tr>";}).join(""):'<tr><td colspan="8">Сохранённых сделок нет</td></tr>';
+const result=x.outcome||((x.settled===false||!numeric(pnl))?"Ожидает":"—");const origin=x.origin==="BACKFILL"?"С 9 ноября":x.origin==="RETRO"?"Пересчёт":"Тест";return "<tr><td>"+esc(date(when))+"</td><td>"+esc(x.betting_epoch)+"</td><td>"+origin+"</td><td>"+esc(x.signal)+"</td><td>"+esc(money(x.projected_stake??x.stake))+"</td><td>"+esc(result)+"</td><td class='"+(Number(pnl)>0?"positive":Number(pnl)<0?"negative":"")+"'>"+esc(money(pnl))+"</td><td>"+esc(money(bank))+"</td></tr>";}).join(""):'<tr><td colspan="8">Сохранённых сделок нет</td></tr>';
 pagination();}
 async function load(all=true){if(busy)return;busy=true;$("refresh").disabled=true;pagination();$("error").hidden=true;set("connection","Чтение сохранённой истории…");
 try{const path="/history/"+mode+"?limit="+limit+"&offset="+offset+(mode==="live"?"&trades_only=true":"");

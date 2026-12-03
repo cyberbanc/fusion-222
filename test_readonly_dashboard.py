@@ -87,6 +87,26 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(client.post("/status").status_code, 405)
         self.assertEqual(original, json.dumps(self.state, default=str, sort_keys=True))
 
+    def test_backfill_aggregates_without_replacing_saved_history(self):
+        self.state.update(bank=self.metrics["bank"] + 10.0, trades_count=292)
+        trade = {"betting_epoch": 531420, "signal": "UP", "stake": 22.0, "pnl": 15.0,
+                 "outcome": "WIN", "bank_after": self.state["bank"] + 15.0, "origin": "BACKFILL"}
+        report = {"period": {"opening_bank": self.state["bank"]}, "trades": [trade],
+                  "combined": {"trades_count": 293}, "unresolved": []}
+        with patch.object(target, "BACKFILL", report), self.fixtures(), TestClient(target.app) as client:
+            status = client.get("/status").json()
+            self.assertEqual(status["paper_state"]["trades_count"], 292)
+            self.assertEqual(status["paper_backfill"]["combined"]["trades_count"], 293)
+            self.assertEqual(status["replay_coverage"]["status"], "replayed")
+            legacy = client.get("/history/combined?limit=2").json()
+            combined = client.get("/history/combined-with-backfill?limit=2").json()
+            self.assertEqual(combined["count"], legacy["count"] + 1)
+            self.assertEqual(combined["history"], [trade, legacy["history"][0]])
+            self.assertEqual(client.get("/history/combined-with-backfill?limit=2&offset=1").json()["history"],
+                             legacy["history"])
+            self.assertEqual(client.get("/history/backfill").json()["history"], [trade])
+            self.assertIn("531420", client.get("/history/export-backfill.csv").text)
+
     def test_refuses_missing_state_without_reset(self):
         with self.fixtures():
             self.state.clear()
