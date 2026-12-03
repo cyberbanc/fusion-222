@@ -16,6 +16,9 @@ from app import db, main
 
 class DashboardTests(unittest.TestCase):
     def setUp(self):
+        file_result = patch.object(target, "BACKFILL", None)
+        file_result.start()
+        self.addCleanup(file_result.stop)
         self.rows, self.metrics = db._retro_replay(518737)
         self.state = dict(self.metrics, retro_initialized=True, retro_trades_count=291)
         self.live = dict(
