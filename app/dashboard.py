@@ -19,7 +19,17 @@ from . import db
 from . import main as history_api
 from .config import SETTINGS
 
-REVISION = "fusion-222-up-only-readonly-dashboard-2026-11-24"
+REVISION = "fusion-222-up-only-readonly-dashboard-2026-12-03"
+
+REPLAY_COVERAGE = {
+    "status": "waiting_for_market_data",
+    "first_epoch": 531411,
+    "last_epoch": 538166,
+    "round_count": 6756,
+    "settled_rounds": 6743,
+    "rounds_without_oracle": 13,
+    "checked_at": "2026-12-03T09:53:47+04:00",
+}
 
 
 @asynccontextmanager
@@ -81,6 +91,7 @@ def status(
         "mode": "PAPER",
         "reporting_only": True,
         "reporting_revision": REVISION,
+        "replay_coverage": REPLAY_COVERAGE,
         "last_decision_at": last_decision.get("created_at"),
         "last_decision_epoch": last_decision.get("betting_epoch"),
     })
@@ -130,6 +141,12 @@ td:nth-child(2),th:nth-child(2){text-align:left}.pagination{display:flex;justify
 <p>История тестовой стратегии PancakeSwap Prediction. Только направление UP · фиксированная ставка <strong id="stake">—</strong>.</p>
 <div class="status"><strong id="connection">Загрузка сохранённой истории…</strong><span id="last-data" class="muted">Проверка базы данных</span><p class="caption">Режим просмотра истории. Тестовая торговля приостановлена.</p></div>
 <div id="error" class="error" role="alert" hidden></div>
+<section id="replay-coverage" class="status" aria-label="Пересчёт после остановки" hidden>
+  <strong>Пересчёт с 9 ноября ожидает данных</strong>
+  <span id="replay-rounds" class="muted"></span>
+  <p class="caption">Результаты раундов получены из PancakeSwap. Для расчёта сигналов нужен исторический стакан Binance Spot BNB/USDT в момент каждого решения.</p>
+  <p class="caption">Банк и прибыль ниже показывают сохранённую историю до остановки.</p>
+</section>
 <div class="toolbar"><span id="period" class="muted">Период истории: —</span><button id="refresh" type="button">Обновить данные</button></div>
 <section class="metrics" aria-label="Результаты теста">
 <div class="card"><div class="label">Виртуальный банк</div><div class="value" id="bank">—</div><div class="muted" id="start-bank">Начальный банк: —</div></div>
@@ -170,6 +187,11 @@ function pagination(){const n=total?Math.floor(offset/limit)+1:0;set("page","С�
 function renderStatus(data){const s=data.paper_state||{};
 set("connection","История доступна · торговля приостановлена");
 set("last-data","Последнее сохранённое решение: "+date(data.last_decision_at)+" · Дубай, UTC+4");
+const coverage=data.replay_coverage;
+if(coverage?.status==="waiting_for_market_data"){
+  set("replay-rounds",count.format(coverage.round_count)+" раундов проверено, "+count.format(coverage.settled_rounds)+" с итогом от оракула · срез "+date(coverage.checked_at)+" по Дубаю");
+  $("replay-coverage").hidden=false;
+}
 set("period","Начало истории: "+date(data.version_started_at)+" · Дубай, UTC+4");
 set("stake",money(s.fixed_stake));set("bank",money(s.bank));set("start-bank","Начальный банк: "+money(s.start_bank));colored("pnl",s.pnl);
 set("return","Доходность: "+(numeric(s.start_bank)&&Number(s.start_bank)>0?(100*Number(s.pnl)/Number(s.start_bank)).toLocaleString("ru-RU",{maximumFractionDigits:2})+"%":"—"));
