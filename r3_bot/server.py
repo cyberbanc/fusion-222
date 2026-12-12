@@ -1,3 +1,4 @@
+import contextlib
 import collections
 import csv
 import datetime as dt
@@ -68,16 +69,19 @@ def history_archive(store):
     counts={};hashes={};export_ts=int(time.time())
     csv_kinds=('decision','position','trial','equity')
     csv_fields={kind:set() for kind in csv_kinds}
-    with store.export_snapshot() as reader,zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED,compresslevel=5) as z:
-        for kind in sorted(KINDS):
-            name=kind+'.jsonl';h=hashlib.sha256();count=0
-            fields=csv_fields.get(kind)
-            with z.open(name,'w') as f:
-                for batch in reader.export_batches(kind):
-                    for row in batch:
-                        if fields is not None:fields.update(row)
-                        b=json_bytes(row)+b'\n';h.update(b);f.write(b);count+=1
-            counts[kind]=count;hashes[name]=h.hexdigest()
+    with contextlib.ExitStack() as resources, zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED,compresslevel=1) as z:
+        spools={kind:resources.enter_context(tempfile.SpooledTemporaryFile(max_size=1024*1024,mode='w+b')) for kind in csv_kinds}
+        with store.export_snapshot() as reader:
+            for kind in sorted(KINDS):
+                name=kind+'.jsonl';h=hashlib.sha256();count=0
+                fields=csv_fields.get(kind)
+                with z.open(name,'w') as f:
+                    for batch in reader.export_batches(kind):
+                        for row in batch:
+                            if fields is not None:fields.update(row)
+                            b=json_bytes(row)+b'\n';h.update(b);f.write(b);count+=1
+                            if fields is not None:spools[kind].write(b)
+                counts[kind]=count;hashes[name]=h.hexdigest()
         for kind in csv_kinds:
             # Reuse columns collected during the JSONL scan of the same snapshot.
             keys=sorted(csv_fields[kind] or ({'created_ts','account_id','signal','reason','executed'} if kind=='decision' else
@@ -87,9 +91,10 @@ def history_archive(store):
                 text=io.TextIOWrapper(binary,encoding='utf-8-sig',newline='',write_through=True)
                 writer=csv.DictWriter(text,fieldnames=keys)
                 writer.writeheader()
-                for batch in reader.export_batches(kind):
-                    for row in batch:
-                        writer.writerow({k:json.dumps(v,ensure_ascii=False) if isinstance(v,(dict,list)) else v for k,v in row.items()})
+                spool=spools[kind];spool.seek(0)
+                for line in spool:
+                    row=json.loads(line)
+                    writer.writerow({k:json.dumps(v,ensure_ascii=False) if isinstance(v,(dict,list)) else v for k,v in row.items()})
                 text.flush();text.detach()
         manifest={'exported_ts':export_ts,'exported_utc':dt.datetime.fromtimestamp(export_ts,dt.timezone.utc).isoformat(),
             'mode':'PAPER','version':CONFIG['version'],'counts':counts,'sha256_jsonl':hashes,
