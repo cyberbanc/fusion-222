@@ -1,3 +1,4 @@
+import contextlib
 import collections
 import csv
 import datetime as dt
@@ -63,33 +64,50 @@ def study_summary(store,account):
     return {'account_id':account,'cells':list(result.values()),'excursions':excursions,'note':CONFIG['study_note']}
 
 
-def history_archive(store):
-    output=tempfile.SpooledTemporaryFile(max_size=8*1024*1024,mode='w+b')
+@contextlib.contextmanager
+def streaming_zip(output):
+    z=zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED,compresslevel=1)
+    try:
+        yield z
+    except BaseException:
+        # The socket belongs to the handler. Suppress the central directory
+        # on failure so no consumer can accept a partially exported ZIP.
+        z.fp=None
+        raise
+    else:
+        z.close()
+
+
+def write_history_archive(store,output):
     counts={};hashes={};export_ts=int(time.time())
     csv_kinds=('decision','position','trial','equity')
     csv_fields={kind:set() for kind in csv_kinds}
-    with store.export_snapshot() as reader,zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED,compresslevel=5) as z:
-        for kind in sorted(KINDS):
-            name=kind+'.jsonl';h=hashlib.sha256();count=0
-            fields=csv_fields.get(kind)
-            with z.open(name,'w') as f:
-                for batch in reader.export_batches(kind):
-                    for row in batch:
-                        if fields is not None:fields.update(row)
-                        b=json_bytes(row)+b'\n';h.update(b);f.write(b);count+=1
-            counts[kind]=count;hashes[name]=h.hexdigest()
+    with contextlib.ExitStack() as resources, streaming_zip(output) as z:
+        spools={kind:resources.enter_context(tempfile.SpooledTemporaryFile(max_size=1024*1024,mode='w+b')) for kind in csv_kinds}
+        with store.export_snapshot() as reader:
+            for kind in sorted(KINDS):
+                name=kind+'.jsonl';h=hashlib.sha256();count=0
+                fields=csv_fields.get(kind)
+                with z.open(name,'w',force_zip64=True) as f:
+                    for batch in reader.export_batches(kind):
+                        for row in batch:
+                            if fields is not None:fields.update(row)
+                            b=json_bytes(row)+b'\n';h.update(b);f.write(b);count+=1
+                            if fields is not None:spools[kind].write(b)
+                counts[kind]=count;hashes[name]=h.hexdigest()
         for kind in csv_kinds:
             # Reuse columns collected during the JSONL scan of the same snapshot.
             keys=sorted(csv_fields[kind] or ({'created_ts','account_id','signal','reason','executed'} if kind=='decision' else
                 {'entry_ts','account_id','side','entry_price','stop_price','take_price','pnl','mfe_r','mae_r','tp_price_progress'} if kind in ['position','trial'] else
                 {'ts','account_id','bank','equity','drawdown_usd','drawdown_pct'}))
-            with z.open(kind+'.csv','w') as binary:
+            with z.open(kind+'.csv','w',force_zip64=True) as binary:
                 text=io.TextIOWrapper(binary,encoding='utf-8-sig',newline='',write_through=True)
                 writer=csv.DictWriter(text,fieldnames=keys)
                 writer.writeheader()
-                for batch in reader.export_batches(kind):
-                    for row in batch:
-                        writer.writerow({k:json.dumps(v,ensure_ascii=False) if isinstance(v,(dict,list)) else v for k,v in row.items()})
+                spool=spools[kind];spool.seek(0)
+                for line in spool:
+                    row=json.loads(line)
+                    writer.writerow({k:json.dumps(v,ensure_ascii=False) if isinstance(v,(dict,list)) else v for k,v in row.items()})
                 text.flush();text.detach()
         manifest={'exported_ts':export_ts,'exported_utc':dt.datetime.fromtimestamp(export_ts,dt.timezone.utc).isoformat(),
             'mode':'PAPER','version':CONFIG['version'],'counts':counts,'sha256_jsonl':hashes,
@@ -115,8 +133,19 @@ def history_archive(store):
             'При неизвестном порядке касаний в минутной свече выбран стоп первым. Внутри первой неполной минуты учитываются только наблюдаемые котировки.\n'
             'Параметры комиссий и проскальзывания — допущения. Funding учитывается по опубликованной ставке с минутным приближением цены.\n'
             'Исходные JSONL содержат вложенные данные полностью. Их SHA256 и количества указаны в manifest.json.\n')
-    output.seek(0)
-    return output,counts
+    return counts
+
+
+def history_archive(store):
+    # Retain the existing file-based interface for offline callers and tests.
+    output=tempfile.SpooledTemporaryFile(max_size=8*1024*1024,mode='w+b')
+    try:
+        counts=write_history_archive(store,output)
+        output.seek(0)
+        return output,counts
+    except BaseException:
+        output.close()
+        raise
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -164,17 +193,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({'rows':rows,'total':self.store.count(kind,account),
                 'next_before':rows[-1]['created_ts'] if len(rows)==limit else None})
         if path.path=='/exports/history.zip':
-            output,_=history_archive(self.store)
-            output.seek(0,2);length=output.tell();output.seek(0)
-            self.headers_out(content_type='application/zip',length=length)
+            self.close_connection=True
+            self.headers_out(content_type='application/zip')
+            self.send_header('Connection','close')
             self.send_header('Content-Disposition','attachment; filename="fusion-r3-full-history.zip"')
             self.end_headers()
             try:
-                while True:
-                    chunk=output.read(128*1024)
-                    if not chunk:break
-                    self.wfile.write(chunk)
-            finally:output.close()
+                write_history_archive(self.store, self.wfile)
+            except (BrokenPipeError,ConnectionResetError):
+                pass
+            except Exception as exc:
+                # The ZIP is unusable without the complete, checked manifest.
+                # Never append an HTTP error to an already-started response.
+                self.store.event('ERROR','Ошибка экспорта истории',error=type(exc).__name__,path=path.path)
             return
         return self.send_json({'error':'Not found'},404)
 
