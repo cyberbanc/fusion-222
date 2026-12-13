@@ -69,7 +69,7 @@ def study_summary(store,account):
     return {'account_id':account,'cells':list(result.values()),'excursions':excursions,'note':CONFIG['study_note']}
 
 
-def history_archive(store, output=None):
+def history_archive(store, output=None, *, include_csv=True):
     owns_output = output is None
     if owns_output:
         output=tempfile.SpooledTemporaryFile(max_size=8*1024*1024,mode='w+b')
@@ -82,7 +82,7 @@ def history_archive(store, output=None):
                     for row in batch:
                         b=json_bytes(row)+b'\n';h.update(b);f.write(b);count+=1
             counts[kind]=count;hashes[name]=h.hexdigest()
-        for kind in ['decision','position','trial','equity']:
+        for kind in (('decision','position','trial','equity') if include_csv else ()):
             # All fields retained, including nested excursion/threshold metadata.
             keys=set()
             for batch in reader.export_batches(kind):
@@ -187,7 +187,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.flush()
             self._archive_response_started=True
-            history_archive(self.store,self.wfile)
+            history_archive(self.store,self.wfile,include_csv=q.get('format')!=['jsonl'])
             self.wfile.flush()
             return
         return self.send_json({'error':'Not found'},404)
