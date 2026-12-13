@@ -77,7 +77,7 @@ def history_archive(store, output=None):
     with store.export_snapshot() as reader,zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED,compresslevel=5) as z:
         for kind in sorted(KINDS):
             name=kind+'.jsonl';h=hashlib.sha256();count=0
-            with z.open(name,'w') as f:
+            with z.open(name,'w',force_zip64=True) as f:
                 for batch in reader.export_batches(kind):
                     for row in batch:
                         b=json_bytes(row)+b'\n';h.update(b);f.write(b);count+=1
@@ -90,7 +90,7 @@ def history_archive(store, output=None):
             keys=sorted(keys or ({'created_ts','account_id','signal','reason','executed'} if kind=='decision' else
                 {'entry_ts','account_id','side','entry_price','stop_price','take_price','pnl','mfe_r','mae_r','tp_price_progress'} if kind in ['position','trial'] else
                 {'ts','account_id','bank','equity','drawdown_usd','drawdown_pct'}))
-            with z.open(kind+'.csv','w') as binary:
+            with z.open(kind+'.csv','w',force_zip64=True) as binary:
                 text=io.TextIOWrapper(binary,encoding='utf-8-sig',newline='',write_through=True)
                 writer=csv.DictWriter(text,fieldnames=keys)
                 writer.writeheader()
